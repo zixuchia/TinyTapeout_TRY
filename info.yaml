@@ -1,9 +1,10 @@
+
 # Tiny Tapeout project information
 project:
-  title:        "Floating Bubble"
-  author:       "Your Name"
+  title:        ""      # Project title
+  author:       ""      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "A bubble that floats and bounces around the screen over VGA"
+  description:  ""      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     25175000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -12,7 +13,7 @@ project:
 
   # Your top module name must start with "tt_um_". Make it unique by including your github username:
   top_module:  "tt_um_vga_example"
-
+  
   # List your project's source files here. Source files must be in ./src and you must list each source file separately, one per line:
   source_files:
     - "project.v"
