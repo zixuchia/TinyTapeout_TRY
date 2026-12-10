@@ -2,12 +2,11 @@
  * Floating bubble for the Tiny Tapeout VGA Playground
  * SPDX-License-Identifier: Apache-2.0
  *
- * Paste this whole file into the editor at https://vga-playground.com/
- * (it replaces the preset code; hvsync_generator is already provided there).
- *
  * A translucent bubble drifts around the screen, bounces off the edges and
  * gently bobs up and down. No multipliers are used (the "circle" is an
- * octagon built from add/compare/shift), so it stays small enough for a tile.
+ * octagon built from add/compare), and the per-pixel work is split into a
+ * 4-stage pipeline so every register-to-register path is short enough to
+ * meet timing at 25.175 MHz on the slower ASIC process.
  */
 
 `default_nettype none
@@ -37,24 +36,30 @@ module tt_um_vga_example (
       .vpos(pix_y)
   );
 
-  // ------------------------------------------------------- bubble state ---
-  localparam [9:0] R      = 10'd32;  // bubble "radius" in pixels
-  localparam [9:0] R_IN   = 10'd29;  // inner edge of the rim (rim is 3px thick)
-  localparam [9:0] X_MIN  = 10'd40;
-  localparam [9:0] X_MAX  = 10'd600;
-  localparam [9:0] Y_MIN  = 10'd48;  // leaves room for the bobbing offset
-  localparam [9:0] Y_MAX  = 10'd424;
+  // ---------------------------------------------------------- constants ---
+  localparam [9:0] X_MIN = 10'd40;
+  localparam [9:0] X_MAX = 10'd600;
+  localparam [9:0] Y_MIN = 10'd48;   // leaves room for the bobbing offset
+  localparam [9:0] Y_MAX = 10'd424;
 
+  // octagon "radii" (half-widths) and their diagonal limits (~1.375 * r)
+  localparam [6:0] R_OUT  = 7'd32;   // outer edge of the bubble
+  localparam [6:0] R_IN   = 7'd29;   // inner edge of the rim (3px rim)
+  localparam [6:0] R_HL   = 7'd5;    // highlight size
+  localparam [7:0] LIM_OUT = 8'd44;  // 32 + 16 - 4
+  localparam [7:0] LIM_IN  = 8'd40;  // 29 + 14 - 3
+  localparam [7:0] LIM_HL  = 8'd7;   //  5 +  2 - 0
+
+  // ------------------------------------------------------- bubble state ---
   reg [9:0] cx, cy;       // base centre of the bubble
   reg       dir_x, dir_y; // 1 = moving right / down
-  reg [8:0] frame;        // frame counter, drives the bobbing
+  reg [6:0] frame;        // frame counter, drives the bobbing
 
   // one tick per frame: when the beam is at the top-left pixel
   wire frame_tick = (pix_x == 10'd0) && (pix_y == 10'd0);
 
   // bobbing: triangle wave 0..7 px, period 128 frames (~2 s)
-  wire [5:0] tri_raw = frame[6] ? ~frame[5:0] : frame[5:0];
-  wire [9:0] bob     = {7'd0, tri_raw[5:3]};
+  wire [2:0] bob = frame[6] ? ~frame[5:3] : frame[5:3];
 
   always @(posedge clk) begin
     if (~rst_n) begin
@@ -62,9 +67,9 @@ module tt_um_vga_example (
       cy    <= 10'd160;
       dir_x <= 1'b1;
       dir_y <= 1'b1;
-      frame <= 9'd0;
+      frame <= 7'd0;
     end else if (frame_tick) begin
-      frame <= frame + 9'd1;
+      frame <= frame + 7'd1;
 
       // horizontal: 1 px every frame
       cx <= dir_x ? cx + 10'd1 : cx - 10'd1;
@@ -80,56 +85,97 @@ module tt_um_vga_example (
     end
   end
 
-  wire [9:0] by = cy + bob;  // where the bubble is actually drawn
+  // where the bubble is drawn vertically (registered to keep the path short)
+  reg [9:0] by;
+  always @(posedge clk) by <= cy + {7'd0, bob};
 
-  // ------------------------------------------------ octagon distance test --
-  // Signed distance from the bubble centre, then absolute value.
-  wire signed [10:0] dx = $signed({1'b0, pix_x}) - $signed({1'b0, cx});
-  wire signed [10:0] dy = $signed({1'b0, pix_y}) - $signed({1'b0, by});
-  wire [9:0] ax = dx[10] ? -dx[9:0] : dx[9:0];
-  wire [9:0] ay = dy[10] ? -dy[9:0] : dy[9:0];
+  // ============================================================ PIPELINE ===
+  // Stage 1: distance from the bubble centre (10-bit subtract).
+  //          Keep only 7 signed bits; "near" says the value really fits.
+  wire [9:0] dx_full = pix_x - cx;
+  wire [9:0] dy_full = pix_y - by;
 
-  // octagon with half-width r: |x|<r, |y|<r, |x|+|y| < ~1.375 r
-  function inside_oct(input [9:0] a, input [9:0] b, input [9:0] r);
-    reg [9:0] lim;
-    begin
-      lim        = r + (r >> 1) - (r >> 3);
-      inside_oct = (a < r) && (b < r) && ((a + b) < lim);
-    end
-  endfunction
+  reg [6:0] dx1, dy1;
+  reg       near_x1, near_y1;
+  reg       vid1, hs1, vs1;
+  reg [1:0] gy1;
 
-  wire in_outer = inside_oct(ax, ay, R);
-  wire in_inner = inside_oct(ax, ay, R_IN);
-  wire rim      = in_outer & ~in_inner;
+  always @(posedge clk) begin
+    dx1     <= dx_full[6:0];
+    dy1     <= dy_full[6:0];
+    near_x1 <= (dx_full[9:6] == 4'b0000) | (dx_full[9:6] == 4'b1111);
+    near_y1 <= (dy_full[9:6] == 4'b0000) | (dy_full[9:6] == 4'b1111);
+    vid1    <= video_active;
+    hs1     <= hsync;
+    vs1     <= vsync;
+    gy1     <= pix_y[8:7];
+  end
 
-  // small shiny highlight, up and to the left of centre
-  wire signed [10:0] hx = dx + 11'sd12;
-  wire signed [10:0] hy = dy + 11'sd12;
-  wire [9:0] hax = hx[10] ? -hx[9:0] : hx[9:0];
-  wire [9:0] hay = hy[10] ? -hy[9:0] : hy[9:0];
-  wire highlight = inside_oct(hax, hay, 10'd5) & in_inner;
+  // Stage 2: absolute values, and the offset distances for the highlight.
+  reg [6:0] ax2, ay2;
+  reg [7:0] hx2, hy2;
+  reg       near2;
+  reg       vid2, hs2, vs2;
+  reg [1:0] gy2;
 
-  // --------------------------------------------------------------- colour --
-  // background: deep blue at the top fading to cyan at the bottom
-  wire [1:0] bg_r = 2'b00;
-  wire [1:0] bg_g = pix_y[8:7];
-  wire [1:0] bg_b = 2'b11;
+  always @(posedge clk) begin
+    ax2   <= dx1[6] ? (~dx1 + 7'd1) : dx1;
+    ay2   <= dy1[6] ? (~dy1 + 7'd1) : dy1;
+    hx2   <= {dx1[6], dx1} + 8'd12;   // highlight sits up-left of centre
+    hy2   <= {dy1[6], dy1} + 8'd12;
+    near2 <= near_x1 & near_y1;
+    vid2  <= vid1;
+    hs2   <= hs1;
+    vs2   <= vs1;
+    gy2   <= gy1;
+  end
 
-  reg [1:0] R_out, G_out, B_out;
-  always @(*) begin
-    if (~video_active) begin
-      {R_out, G_out, B_out} = 6'b000000;
-    end else if (rim | highlight) begin
-      {R_out, G_out, B_out} = 6'b111111;                       // white
-    end else if (in_inner) begin
-      {R_out, G_out, B_out} = {bg_r | 2'b01, bg_g | 2'b01, bg_b};  // lighter body
+  // Stage 3: octagon tests for the bubble, absolute values for the highlight.
+  wire [7:0] sum3   = {1'b0, ax2} + {1'b0, ay2};
+  wire       outer3 = near2 & (ax2 < R_OUT) & (ay2 < R_OUT) & (sum3 < LIM_OUT);
+  wire       inner3 = near2 & (ax2 < R_IN)  & (ay2 < R_IN)  & (sum3 < LIM_IN);
+  wire [6:0] habs_x = hx2[7] ? (~hx2[6:0] + 7'd1) : hx2[6:0];
+  wire [6:0] habs_y = hy2[7] ? (~hy2[6:0] + 7'd1) : hy2[6:0];
+
+  reg       outer3_r, inner3_r;
+  reg [6:0] hax3, hay3;
+  reg       vid3, hs3, vs3;
+  reg [1:0] gy3;
+
+  always @(posedge clk) begin
+    outer3_r <= outer3;
+    inner3_r <= inner3;
+    hax3     <= habs_x;
+    hay3     <= habs_y;
+    vid3     <= vid2;
+    hs3      <= hs2;
+    vs3      <= vs2;
+    gy3      <= gy2;
+  end
+
+  // Stage 4: highlight test + colour, registered straight to the outputs.
+  wire [7:0] hsum = {1'b0, hax3} + {1'b0, hay3};
+  wire       hl   = (hax3 < R_HL) & (hay3 < R_HL) & (hsum < LIM_HL);
+
+  reg [1:0] r4, g4, b4;
+  reg       hs4, vs4;
+
+  always @(posedge clk) begin
+    hs4 <= hs3;
+    vs4 <= vs3;
+    if (~vid3) begin
+      {r4, g4, b4} <= 6'b000000;                              // blanking
+    end else if ((outer3_r & ~inner3_r) | (hl & inner3_r)) begin
+      {r4, g4, b4} <= 6'b111111;                              // rim + highlight
+    end else if (inner3_r) begin
+      {r4, g4, b4} <= {2'b01, gy3 | 2'b01, 2'b11};            // lighter body
     end else begin
-      {R_out, G_out, B_out} = {bg_r, bg_g, bg_b};
+      {r4, g4, b4} <= {2'b00, gy3, 2'b11};                    // blue -> cyan sky
     end
   end
 
   // Tiny VGA PMOD pinout: {hsync, B0, G0, R0, vsync, B1, G1, R1}
-  assign uo_out  = {hsync, B_out[0], G_out[0], R_out[0], vsync, B_out[1], G_out[1], R_out[1]};
+  assign uo_out  = {hs4, b4[0], g4[0], r4[0], vs4, b4[1], g4[1], r4[1]};
   assign uio_out = 8'b0;
   assign uio_oe  = 8'b0;
 
